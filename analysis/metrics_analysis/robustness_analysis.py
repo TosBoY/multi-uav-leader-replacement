@@ -15,14 +15,26 @@ import pandas as pd
 from matplotlib.ticker import MaxNLocator
 
 try:
-    from ._common import PROJECT_ROOT, load_run_metrics
+    from ._common import (
+        PROJECT_ROOT,
+        load_run_metrics_by_difficulty_window,
+    )
 except ImportError:
     PROJECT_ROOT = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(PROJECT_ROOT))
-    from analysis.metrics_analysis._common import PROJECT_ROOT, load_run_metrics
+    from analysis.metrics_analysis._common import (
+        PROJECT_ROOT,
+        load_run_metrics_by_difficulty_window,
+    )
 
 
 OUTPUT_DIRECTORY = PROJECT_ROOT / "results" / "analysis" / "robustness"
+DIFFICULTY_BAND_COUNT = 12
+DIFFICULTY_WINDOWS = (
+    ("difficulty_score_pre_fail_1s", "Pre-failure (1 s)"),
+    ("difficulty_score_post_fail_1s", "Post-failure (1 s)"),
+    ("difficulty_score_post_fail_3s", "Post-failure (3 s)"),
+)
 
 RUN_COLUMNS = [
     "run_id",
@@ -45,19 +57,59 @@ RUN_COLUMNS = [
 
 def _load_metrics() -> pd.DataFrame:
     """Load run metrics and post-failure trajectory difficulty."""
-    return load_run_metrics(RUN_COLUMNS)
+    return load_run_metrics_by_difficulty_window(RUN_COLUMNS)
 
 
 def _prepare_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
     """Add normalized recovery and safety values."""
     result = metrics.copy()
+    if not any(
+        score_column in result
+        for score_column, _ in DIFFICULTY_WINDOWS
+    ) and "difficulty_score" in result:
+        for score_column, _ in DIFFICULTY_WINDOWS:
+            result[score_column] = result["difficulty_score"].copy()
     survivor_count = result["number_of_drone"] - 1
     result["recovery_success_01"] = result["settle_time_01"].notna()
     result["matched_percentage_01"] = (
         100.0 * result["n_matched_01"] / survivor_count
     )
     result["safety_success"] = result["n_close_steps"].fillna(0).eq(0)
+    for score_column, _ in DIFFICULTY_WINDOWS:
+        if score_column in result:
+            band_column = score_column.replace(
+                "difficulty_score",
+                "difficulty_band",
+            )
+            result[band_column] = _difficulty_bands(result[score_column])
+    result["difficulty_band"] = result[
+        "difficulty_band_post_fail_3s"
+    ].copy()
     return result
+
+
+def _difficulty_bands(values: pd.Series) -> pd.Series:
+    """Assign fixed-width trajectory-difficulty bands."""
+    bands = pd.Series(pd.NA, index=values.index, dtype="object")
+    valid = values.dropna()
+    if valid.empty:
+        return bands
+    if valid.nunique() == 1:
+        bands.loc[valid.index] = f"all ({valid.iloc[0]:.3f})"
+        return bands
+    edges = np.linspace(
+        float(valid.min()),
+        float(valid.max()),
+        DIFFICULTY_BAND_COUNT + 1,
+    )
+    categorized = pd.cut(
+        valid,
+        bins=edges,
+        include_lowest=True,
+        duplicates="drop",
+    )
+    bands.loc[valid.index] = categorized.map(str)
+    return bands
 
 
 def _group_summary(
@@ -92,7 +144,49 @@ def _group_summary(
     )
 
 
-def _write_conclusion(summary: pd.DataFrame) -> None:
+def _condition_summary(metrics: pd.DataFrame) -> pd.DataFrame:
+    """Summarize robustness for each method and scenario factor."""
+    conditions = [
+        "shape",
+        "spread",
+        "plane",
+        "number_of_drone",
+    ]
+    conditions.extend(
+        score_column.replace("difficulty_score", "difficulty_band")
+        for score_column, _ in DIFFICULTY_WINDOWS
+        if score_column.replace("difficulty_score", "difficulty_band")
+        in metrics
+    )
+    summaries = []
+    for condition in conditions:
+        grouped = (
+            metrics.dropna(subset=[condition])
+            .groupby(["election_type", condition], as_index=False)
+            .agg(
+                run_count=("run_id", "count"),
+                recovery_success_rate=("recovery_success_01", "mean"),
+                median_settle_time=("settle_time_01", "median"),
+                mean_matched_percentage=("matched_percentage_01", "mean"),
+                mean_error=("mean_error", "mean"),
+                mean_peak_error=("peak_error", "mean"),
+                mean_min_separation=("min_separation", "mean"),
+                mean_close_steps=("n_close_steps", "mean"),
+                safety_success_rate=("safety_success", "mean"),
+            )
+            .rename(columns={condition: "condition_value"})
+        )
+        grouped.insert(0, "condition", condition)
+        grouped["recovery_success_rate"] *= 100.0
+        grouped["safety_success_rate"] *= 100.0
+        summaries.append(grouped)
+    return pd.concat(summaries, ignore_index=True)
+
+
+def _write_conclusion(
+    summary: pd.DataFrame,
+    condition_summary: pd.DataFrame | None = None,
+) -> None:
     """Write a detailed, data-driven robustness conclusion."""
     if summary.empty:
         conclusion = "No robustness data was available.\n"
@@ -147,6 +241,30 @@ def _write_conclusion(summary: pd.DataFrame) -> None:
             f"{safest['election_type']} "
             f"({percent(safest['safety_success_rate'])})"
         )
+        if condition_summary is not None:
+            lines.extend(["", "Robustness by scenario factor"])
+            for condition, grouped in condition_summary.groupby(
+                "condition",
+                sort=False,
+            ):
+                valid = grouped.dropna(subset=["safety_success_rate"])
+                if valid.empty:
+                    continue
+                safest_condition = valid.loc[
+                    valid["safety_success_rate"].idxmax()
+                ]
+                weakest = valid.loc[
+                    valid["mean_error"].idxmax()
+                ]
+                lines.append(
+                    f"- {condition}: safest={safest_condition['election_type']} "
+                    f"at {safest_condition['condition_value']} "
+                    f"({percent(safest_condition['safety_success_rate'])}, "
+                    f"n={int(safest_condition['run_count'])}); "
+                    f"highest mean error={weakest['election_type']} at "
+                    f"{weakest['condition_value']} "
+                    f"({weakest['mean_error']:.3f} m)"
+                )
         lines.extend(
             [
                 "",
@@ -245,66 +363,294 @@ def _save_category_plot(
 
 
 def _save_difficulty_scatter(metrics: pd.DataFrame) -> None:
-    """Save binned recovery-time distributions against trajectory difficulty."""
-    valid = metrics.dropna(
-        subset=["difficulty_score", "settle_time_01"],
-    ).copy()
-    if valid.empty:
+    """Compatibility alias; use the method-and-difficulty profile instead."""
+    _save_method_difficulty_plot(metrics)
+
+
+def _save_method_difficulty_plot(metrics: pd.DataFrame) -> None:
+    """Plot robustness profiles for each of the three difficulty time windows."""
+    available_windows = [
+        (score_column, label)
+        for score_column, label in DIFFICULTY_WINDOWS
+        if score_column in metrics
+    ]
+    if not available_windows:
         return
-    bin_count = min(10, valid["difficulty_score"].nunique())
-    if bin_count > 1:
-        valid["difficulty_bin"] = pd.qcut(
-            valid["difficulty_score"],
-            q=bin_count,
-            duplicates="drop",
-        )
-    else:
-        valid["difficulty_bin"] = "all"
-    grouped = (
-        valid.groupby(["election_type", "difficulty_bin"], observed=True)
-        .agg(
-            difficulty=("difficulty_score", "median"),
-            recovery_time=("settle_time_01", "median"),
-            lower=("settle_time_01", lambda values: values.quantile(0.25)),
-            upper=("settle_time_01", lambda values: values.quantile(0.75)),
-        )
-        .reset_index()
-        .sort_values("difficulty")
+    figure, axes = plt.subplots(
+        len(available_windows),
+        1,
+        figsize=(13, 5 * len(available_windows)),
+        sharex=True,
     )
-    figure, axis = plt.subplots(figsize=(10, 6))
-    for method, group in grouped.groupby("election_type", sort=True):
-        axis.plot(
-            group["difficulty"],
-            group["recovery_time"],
-            marker="o",
-            linewidth=2,
-            label=method,
+    if len(available_windows) == 1:
+        axes = np.asarray([axes])
+
+    for axis, (score_column, label) in zip(axes, available_windows):
+        window_metrics = metrics.dropna(
+            subset=[score_column, "election_type"]
+        ).copy()
+        window_metrics["difficulty_band"] = _difficulty_bands(
+            window_metrics[score_column]
         )
-        axis.fill_between(
-            group["difficulty"],
-            group["lower"],
-            group["upper"],
-            alpha=0.15,
+        grouped = (
+            window_metrics.groupby(
+                ["election_type", "difficulty_band"],
+                as_index=False,
+            )
+            .agg(
+                safety_success=("safety_success", "mean"),
+                mean_error=("mean_error", "mean"),
+                difficulty_value=(score_column, "mean"),
+            )
         )
+        if grouped.empty:
+            axis.set_visible(False)
+            continue
+        bands = (
+            grouped[["difficulty_band", "difficulty_value"]]
+            .drop_duplicates()
+            .sort_values("difficulty_value")["difficulty_band"]
+            .tolist()
+        )
+        methods = sorted(grouped["election_type"].unique())
+        x = np.arange(len(bands))
+        for method in methods:
+            values = (
+                grouped[grouped["election_type"] == method]
+                .set_index("difficulty_band")
+                .reindex(bands)
+            )
+            axis.plot(
+                x,
+                values["safety_success"] * 100.0,
+                marker="o",
+                linewidth=2,
+                label=method,
+            )
+        axis.set_title(label)
+        axis.set_ylabel("Safety success (%)")
+        axis.set_ylim(0, 100)
+        axis.set_xticks(
+            x,
+            [str(band) for band in bands],
+            rotation=25,
+            ha="right",
+        )
+        axis.grid(alpha=0.25)
+        axis.set_axisbelow(True)
+    axes[0].legend(title="Election method", ncol=2)
+    axes[-1].set_xlabel("Trajectory difficulty band (easy to hard)")
     figure.suptitle(
-        "Recovery time versus trajectory difficulty",
-        fontsize=14,
+        "Robustness performance as difficulty changes across time windows",
+        fontsize=16,
         fontweight="bold",
     )
     figure.text(
         0.5,
         0.925,
-        "Lines show median recovery time in difficulty quantile bins; "
-        "shaded areas show the interquartile range.",
+        "Each panel uses an independent difficulty scale for its time window.",
         ha="center",
         wrap=True,
     )
-    axis.set_xlabel("Trajectory difficulty score")
-    axis.set_ylabel("Settle time (s)")
-    axis.legend()
-    figure.tight_layout(rect=(0, 0, 1, 0.88))
+    figure.tight_layout(rect=(0, 0, 1, 0.9))
     figure.savefig(
-        OUTPUT_DIRECTORY / "recovery_time_vs_difficulty.png",
+        OUTPUT_DIRECTORY / "robustness_by_method_and_difficulty.png",
+        dpi=180,
+    )
+    plt.close(figure)
+
+
+def _save_method_dashboard(
+    metrics: pd.DataFrame,
+    summary: pd.DataFrame,
+) -> None:
+    """Save the main robustness comparison as one four-panel figure."""
+    if summary.empty:
+        return
+
+    methods = summary["election_type"].tolist()
+    x = np.arange(len(methods))
+    figure, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+    axes[0, 0].bar(
+        x - 0.18,
+        summary["recovery_success_rate"],
+        0.36,
+        label="Recovery success",
+    )
+    axes[0, 0].bar(
+        x + 0.18,
+        summary["safety_success_rate"],
+        0.36,
+        label="Safety success",
+    )
+    axes[0, 0].set_title("Recovery and safety success")
+    axes[0, 0].set_ylabel("Successful runs (%)")
+    axes[0, 0].set_ylim(0, 100)
+    axes[0, 0].legend()
+
+    error_groups = [
+        metrics.loc[
+            metrics["election_type"] == method, "mean_error"
+        ].dropna().to_numpy()
+        for method in methods
+    ]
+    axes[0, 1].boxplot(
+        error_groups,
+        tick_labels=methods,
+        patch_artist=True,
+        showfliers=False,
+        boxprops={"facecolor": "#fcecc9"},
+        medianprops={"color": "#d00000", "linewidth": 2},
+    )
+    axes[0, 1].set_title("Tracking-error distribution")
+    axes[0, 1].set_ylabel("Mean position error (m)")
+
+    separation_groups = [
+        metrics.loc[
+            metrics["election_type"] == method, "min_separation"
+        ].dropna().to_numpy()
+        for method in methods
+    ]
+    axes[1, 0].boxplot(
+        separation_groups,
+        tick_labels=methods,
+        patch_artist=True,
+        showfliers=False,
+        boxprops={"facecolor": "#d8f3dc"},
+        medianprops={"color": "#d00000", "linewidth": 2},
+    )
+    axes[1, 0].axhline(
+        0.5,
+        color="#222222",
+        linestyle="--",
+        linewidth=1.2,
+        label="Safety threshold",
+    )
+    axes[1, 0].set_title("Safety-margin distribution")
+    axes[1, 0].set_ylabel("Minimum separation (m)")
+    axes[1, 0].legend()
+
+    close_step_groups = [
+        metrics.loc[
+            metrics["election_type"] == method, "n_close_steps"
+        ].dropna().to_numpy()
+        for method in methods
+    ]
+    axes[1, 1].boxplot(
+        close_step_groups,
+        tick_labels=methods,
+        patch_artist=True,
+        showfliers=False,
+        boxprops={"facecolor": "#f4cccc"},
+        medianprops={"color": "#d00000", "linewidth": 2},
+    )
+    axes[1, 1].set_title("Safety-violation distribution")
+    axes[1, 1].set_ylabel("Close timesteps")
+
+    for axis in axes.flat:
+        axis.set_xticks(x, methods, rotation=25)
+        axis.grid(axis="y", alpha=0.25)
+        axis.set_axisbelow(True)
+    figure.suptitle(
+        "Robustness performance by election method",
+        fontsize=16,
+        fontweight="bold",
+    )
+    figure.text(
+        0.5,
+        0.925,
+        "Higher safety success and separation margins are better; lower "
+        "tracking error and close-timestep counts indicate stronger robustness.",
+        ha="center",
+        wrap=True,
+    )
+    figure.tight_layout(rect=(0, 0, 1, 0.9))
+    figure.savefig(
+        OUTPUT_DIRECTORY / "robustness_method_dashboard.png",
+        dpi=180,
+    )
+    plt.close(figure)
+
+
+def _save_factor_dashboard(metrics: pd.DataFrame) -> None:
+    """Save safety and tracking-error responses across experimental factors."""
+    factors = [
+        ("shape", "Formation shape"),
+        ("spread", "Formation spread (m)"),
+        ("plane", "Formation plane"),
+        ("number_of_drone", "Swarm size"),
+    ]
+    methods = sorted(metrics["election_type"].dropna().unique())
+    figure, axes = plt.subplots(
+        2,
+        len(factors),
+        figsize=(18, 8),
+        squeeze=False,
+    )
+    for column_index, (factor, label) in enumerate(factors):
+        grouped = (
+            metrics.groupby(["election_type", factor], dropna=False)
+            .agg(
+                safety=("safety_success", "mean"),
+                mean_error=("mean_error", "mean"),
+            )
+            .reset_index()
+        )
+        raw_categories = grouped[factor].dropna().unique()
+        if factor in ("spread", "number_of_drone"):
+            categories = sorted(raw_categories, key=float)
+        else:
+            categories = sorted(raw_categories, key=str)
+        x = np.arange(len(categories))
+        for method in methods:
+            values = (
+                grouped[grouped["election_type"] == method]
+                .set_index(factor)
+                .reindex(categories)
+            )
+            axes[0, column_index].plot(
+                x,
+                values["safety"] * 100.0,
+                marker="o",
+                label=method,
+            )
+            axes[1, column_index].plot(
+                x,
+                values["mean_error"],
+                marker="o",
+                label=method,
+            )
+        axes[0, column_index].set_title(label)
+        axes[0, column_index].set_ylim(0, 100)
+        axes[0, column_index].set_ylabel("Safety success (%)")
+        axes[1, column_index].set_ylabel("Mean error (m)")
+        axes[1, column_index].set_xticks(
+            x,
+            [str(category) for category in categories],
+            rotation=30,
+            ha="right",
+        )
+        for axis in axes[:, column_index]:
+            axis.grid(alpha=0.25)
+            axis.set_axisbelow(True)
+    axes[0, 0].legend(loc="best")
+    figure.suptitle(
+        "Robustness response to scenario factors",
+        fontsize=16,
+        fontweight="bold",
+    )
+    figure.text(
+        0.5,
+        0.925,
+        "Each line is an election method. Compare lines within a column "
+        "to isolate how each factor changes safety and tracking error.",
+        ha="center",
+        wrap=True,
+    )
+    figure.tight_layout(rect=(0, 0, 1, 0.89))
+    figure.savefig(
+        OUTPUT_DIRECTORY / "robustness_factor_dashboard.png",
         dpi=180,
     )
     plt.close(figure)
@@ -313,22 +659,20 @@ def _save_difficulty_scatter(metrics: pd.DataFrame) -> None:
 def main() -> None:
     """Create robustness CSV summaries and graphs."""
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    for legacy_name in (
+        "recovery_time_by_swarm_size.png",
+        "recovery_time_by_formation_shape.png",
+        "recovery_time_by_formation_spread.png",
+        "recovery_time_vs_difficulty.png",
+        "robustness_error_vs_difficulty.png",
+    ):
+        legacy_plot = OUTPUT_DIRECTORY / legacy_name
+        if legacy_plot.exists():
+            legacy_plot.unlink()
     metrics = _prepare_metrics(_load_metrics())
 
-    condition_columns = [
-        "election_type",
-        "number_of_drone",
-        "shape",
-        "spread",
-        "plane",
-        "path_id",
-    ]
-    condition_summary = _group_summary(metrics, condition_columns)
+    condition_summary = _condition_summary(metrics)
     method_summary = _group_summary(metrics, ["election_type"])
-    difficulty_summary = _group_summary(
-        metrics,
-        ["election_type", "difficulty_score"],
-    )
 
     metrics.to_csv(
         OUTPUT_DIRECTORY / "robustness_run_results.csv",
@@ -342,47 +686,37 @@ def main() -> None:
         OUTPUT_DIRECTORY / "robustness_method_summary.csv",
         index=False,
     )
-    difficulty_summary.to_csv(
-        OUTPUT_DIRECTORY / "robustness_by_difficulty.csv",
-        index=False,
-    )
-    _write_conclusion(method_summary)
-
-    _save_line_plot(
-        metrics,
-        "number_of_drone",
-        "Robustness across swarm size",
-        "Lower recovery time indicates faster recovery as the number of "
-        "drones changes.",
-        "Number of drones",
-        "Median settle time (s)",
-        "recovery_time_by_swarm_size.png",
-    )
-    _save_category_plot(
-        metrics,
-        "shape",
-        "Robustness across formation shape",
-        "Lower values indicate faster recovery for each formation shape.",
-        "Formation shape",
-        "recovery_time_by_formation_shape.png",
-    )
-    _save_category_plot(
-        metrics,
-        "spread",
-        "Robustness across formation spread",
-        "Lower values indicate faster recovery at each formation spread.",
-        "Formation spread (m)",
-        "recovery_time_by_formation_spread.png",
-    )
-    _save_category_plot(
-        metrics,
-        "difficulty_band",
-        "Robustness across trajectory difficulty",
-        "Lower values indicate faster recovery across trajectory difficulty.",
-        "Trajectory difficulty",
-        "recovery_time_by_difficulty.png",
-    )
-    _save_difficulty_scatter(metrics)
+    difficulty_summaries = []
+    for score_column, label in DIFFICULTY_WINDOWS:
+        band_column = score_column.replace(
+            "difficulty_score",
+            "difficulty_band",
+        )
+        if band_column not in metrics:
+            continue
+        window_summary = condition_summary.loc[
+            condition_summary["condition"] == band_column
+        ].copy()
+        window_summary.insert(1, "time_window", label)
+        difficulty_summaries.append(window_summary)
+    if difficulty_summaries:
+        combined_difficulty_summary = pd.concat(
+            difficulty_summaries,
+            ignore_index=True,
+        )
+        combined_difficulty_summary.to_csv(
+            OUTPUT_DIRECTORY / "robustness_by_difficulty.csv",
+            index=False,
+        )
+        combined_difficulty_summary.to_csv(
+            OUTPUT_DIRECTORY
+            / "robustness_by_method_and_difficulty.csv",
+            index=False,
+        )
+    _write_conclusion(method_summary, condition_summary)
+    _save_method_dashboard(metrics, method_summary)
+    _save_factor_dashboard(metrics)
+    _save_method_difficulty_plot(metrics)
 
     print(f"Wrote robustness CSV files and graphs to {OUTPUT_DIRECTORY}")
 

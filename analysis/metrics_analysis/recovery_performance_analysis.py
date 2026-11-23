@@ -17,8 +17,7 @@ try:
     from ._common import (
         PROJECT_ROOT,
         load_drone_metrics,
-        load_run_metrics,
-        summarize_by_conditions,
+            load_run_metrics_by_difficulty_window,
     )
 except ImportError:
     PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -26,12 +25,17 @@ except ImportError:
     from analysis.metrics_analysis._common import (
         PROJECT_ROOT,
         load_drone_metrics,
-        load_run_metrics,
-        summarize_by_conditions,
+        load_run_metrics_by_difficulty_window,
     )
 
 
 OUTPUT_DIRECTORY = PROJECT_ROOT / "results" / "analysis" / "recovery_performance"
+DIFFICULTY_BAND_COUNT = 12
+DIFFICULTY_WINDOWS = (
+    ("difficulty_score_pre_fail_1s", "Pre-failure (1 s)"),
+    ("difficulty_score_post_fail_1s", "Post-failure (1 s)"),
+    ("difficulty_score_post_fail_3s", "Post-failure (3 s)"),
+)
 
 RUN_COLUMNS = [
     "run_id",
@@ -63,7 +67,7 @@ DRONE_COLUMNS = [
 
 def _load_metrics() -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the run-level and drone-level recovery metrics."""
-    run_metrics = load_run_metrics(RUN_COLUMNS)
+    run_metrics = load_run_metrics_by_difficulty_window(RUN_COLUMNS)
     drone_metrics = load_drone_metrics(DRONE_COLUMNS)
     return run_metrics, drone_metrics
 
@@ -93,7 +97,42 @@ def _prepare_run_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
         100.0 * result["n_never_matched_002"] / survivor_count
     )
     result["safety_success"] = result["n_close_steps"].fillna(0).eq(0)
+    for score_column, _ in DIFFICULTY_WINDOWS:
+        if score_column in result:
+            band_column = score_column.replace(
+                "difficulty_score",
+                "difficulty_band",
+            )
+            result[band_column] = _difficulty_bands(result[score_column])
+    if "difficulty_band_post_fail_3s" in result:
+        result["difficulty_band"] = result[
+            "difficulty_band_post_fail_3s"
+        ].copy()
     return result
+
+
+def _difficulty_bands(values: pd.Series) -> pd.Series:
+    """Assign readable, equally spaced trajectory-difficulty bands."""
+    bands = pd.Series(pd.NA, index=values.index, dtype="object")
+    valid = values.dropna()
+    if valid.empty:
+        return bands
+    if valid.nunique() == 1:
+        bands.loc[valid.index] = f"all ({valid.iloc[0]:.3f})"
+        return bands
+    edges = np.linspace(
+        float(valid.min()),
+        float(valid.max()),
+        DIFFICULTY_BAND_COUNT + 1,
+    )
+    categorized = pd.cut(
+        valid,
+        bins=edges,
+        include_lowest=True,
+        duplicates="drop",
+    )
+    bands.loc[valid.index] = categorized.map(str)
+    return bands
 
 
 def _prepare_drone_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
@@ -160,6 +199,61 @@ def _method_summary(
     return summary.sort_values("election_type").reset_index(drop=True)
 
 
+def _condition_summary(
+    metrics: pd.DataFrame,
+    drone_metrics: pd.DataFrame,
+) -> pd.DataFrame:
+    """Summarize recovery quality for every method and scenario factor."""
+    metrics = metrics.merge(drone_metrics, on="run_id", how="left")
+    aggregations = {
+        "run_count": ("run_id", "count"),
+        "recovery_success_rate_01": ("recovery_success_01", "mean"),
+        "recovery_success_rate_002": ("recovery_success_002", "mean"),
+        "median_settle_time_01": ("settle_time_01", "median"),
+        "median_settle_time_002": ("settle_time_002", "median"),
+        "mean_matched_percentage_01": ("matched_percentage_01", "mean"),
+        "mean_unstable_percentage_01": ("unstable_percentage_01", "mean"),
+        "mean_never_matched_percentage_01": (
+            "never_matched_percentage_01",
+            "mean",
+        ),
+        "mean_excursions_01": ("mean_excursions_01", "mean"),
+        "safety_success_rate": ("safety_success", "mean"),
+    }
+    conditions = [
+        "shape",
+        "spread",
+        "plane",
+        "number_of_drone",
+    ]
+    conditions.extend(
+        score_column.replace("difficulty_score", "difficulty_band")
+        for score_column, _ in DIFFICULTY_WINDOWS
+        if score_column.replace("difficulty_score", "difficulty_band")
+        in metrics
+    )
+    summaries = []
+    for condition in conditions:
+        grouped = (
+            metrics.dropna(subset=[condition]).groupby(
+                ["election_type", condition],
+                as_index=False,
+            )
+            .agg(**aggregations)
+            .rename(columns={condition: "condition_value"})
+        )
+        grouped.insert(0, "condition", condition)
+        summaries.append(grouped)
+    result = pd.concat(summaries, ignore_index=True)
+    for column in (
+        "recovery_success_rate_01",
+        "recovery_success_rate_002",
+        "safety_success_rate",
+    ):
+        result[column] *= 100.0
+    return result
+
+
 def _write_conclusion(
     summary: pd.DataFrame,
     condition_summary: pd.DataFrame,
@@ -220,35 +314,22 @@ def _write_conclusion(
                 f"{fastest['election_type']} "
                 f"({fastest['median_settle_time_01']:.3f} s)."
             )
-        valid_conditions = condition_summary.dropna(
-            subset=["recovery_success_rate_01"],
-        )
-        if not valid_conditions.empty:
-            best_condition = valid_conditions.loc[
-                valid_conditions["recovery_success_rate_01"].idxmax()
-            ]
-            worst_condition = valid_conditions.loc[
-                valid_conditions["recovery_success_rate_01"].idxmin()
-            ]
-            lines.extend(
-                [
-                    "",
-                    "Condition comparison",
-                    (
-                        f"- Strongest condition: "
-                        f"{best_condition['condition']}="
-                        f"{best_condition['condition_value']} for "
-                        f"{best_condition['election_type']} "
-                        f"({percent(best_condition['recovery_success_rate_01'])})"
-                    ),
-                    (
-                        f"- Weakest condition: "
-                        f"{worst_condition['condition']}="
-                        f"{worst_condition['condition_value']} for "
-                        f"{worst_condition['election_type']} "
-                        f"({percent(worst_condition['recovery_success_rate_01'])})"
-                    ),
-                ]
+        lines.extend(["", "Condition comparison"])
+        for condition, group in condition_summary.groupby("condition", sort=False):
+            valid = group.dropna(subset=["recovery_success_rate_01"])
+            if valid.empty:
+                continue
+            best = valid.loc[valid["recovery_success_rate_01"].idxmax()]
+            worst = valid.loc[valid["recovery_success_rate_01"].idxmin()]
+            lines.append(
+                f"- {condition}: best={best['election_type']} at "
+                f"{best['condition_value']} "
+                f"({percent(best['recovery_success_rate_01'])}, "
+                f"n={int(best['run_count'])}); "
+                f"weakest={worst['election_type']} at "
+                f"{worst['condition_value']} "
+                f"({percent(worst['recovery_success_rate_01'])}, "
+                f"n={int(worst['run_count'])})"
             )
         lines.extend(
             [
@@ -269,134 +350,304 @@ def _write_conclusion(
     )
 
 
-def _save_boxplot(
+def _save_method_dashboard(
     metrics: pd.DataFrame,
-    column: str,
-    title: str,
-    description: str,
-    ylabel: str,
-    filename: str,
-) -> None:
-    """Save a dense-data-friendly distribution plot grouped by election method."""
-    groups = []
-    labels = []
-    for method, group in metrics.groupby("election_type", sort=True):
-        values = group[column].dropna().to_numpy()
-        if len(values):
-            labels.append(method)
-            groups.append(values)
-    if not groups:
-        return
-    figure, axis = plt.subplots(figsize=(9, 6))
-    positions = np.arange(1, len(groups) + 1)
-    violin = axis.violinplot(
-        groups,
-        positions=positions,
-        showmeans=False,
-        showmedians=False,
-        showextrema=False,
-    )
-    for body in violin["bodies"]:
-        body.set_facecolor("#8ecae6")
-        body.set_edgecolor("#277da1")
-        body.set_alpha(0.65)
-    axis.boxplot(
-        groups,
-        positions=positions,
-        widths=0.18,
-        tick_labels=labels,
-        showfliers=False,
-        patch_artist=True,
-        boxprops={"facecolor": "#f8f9fa", "edgecolor": "#222222"},
-        medianprops={"color": "#d00000", "linewidth": 2},
-        whiskerprops={"color": "#222222"},
-        capprops={"color": "#222222"},
-    )
-    figure.suptitle(title, fontsize=14, fontweight="bold")
-    figure.text(0.5, 0.925, description, ha="center", wrap=True)
-    axis.set_xlabel("Election method")
-    axis.set_ylabel(ylabel)
-    axis.tick_params(axis="x", rotation=30)
-    axis.grid(axis="y", alpha=0.25)
-    axis.set_axisbelow(True)
-    figure.tight_layout(rect=(0, 0, 1, 0.88))
-    figure.savefig(OUTPUT_DIRECTORY / filename, dpi=180)
-    plt.close(figure)
-
-
-def _save_bar_chart(
     summary: pd.DataFrame,
-    columns: list[tuple[str, str]],
-    title: str,
-    description: str,
-    ylabel: str,
-    filename: str,
+    drone_metrics: pd.DataFrame,
 ) -> None:
-    """Save a grouped bar chart from the method summary."""
-    figure, axis = plt.subplots(figsize=(10, 6))
-    x = np.arange(len(summary))
-    width = 0.8 / len(columns)
-    for index, (column, label) in enumerate(columns):
-        axis.bar(
-            x + (index - (len(columns) - 1) / 2) * width,
-            summary[column],
-            width,
-            label=label,
-        )
-    figure.suptitle(title, fontsize=14, fontweight="bold")
-    figure.text(0.5, 0.925, description, ha="center", wrap=True)
-    axis.set_xlabel("Election method")
-    axis.set_ylabel(ylabel)
-    axis.set_xticks(x, summary["election_type"], rotation=30)
-    axis.legend()
-    figure.tight_layout(rect=(0, 0, 1, 0.88))
-    figure.savefig(OUTPUT_DIRECTORY / filename, dpi=180)
-    plt.close(figure)
+    """Save the main method comparison as one compact four-panel figure."""
+    figure, axes = plt.subplots(2, 2, figsize=(14, 10))
+    methods = summary["election_type"].tolist()
+    x = np.arange(len(methods))
+    colors = [f"C{index}" for index in range(len(methods))]
 
-
-def _save_condition_plot(
-    metrics: pd.DataFrame,
-    condition: str,
-    title: str,
-    description: str,
-    xlabel: str,
-    filename: str,
-) -> None:
-    """Save median recovery time by method and scenario condition."""
-    grouped = (
-        metrics.groupby(["election_type", condition], as_index=False)
-        .agg(recovery_time=("settle_time_01", "median"))
+    axes[0, 0].bar(
+        x - 0.18,
+        summary["recovery_success_rate_01"],
+        0.36,
+        label="Loose (0.1)",
     )
-    categories = sorted(grouped[condition].dropna().unique())
-    methods = sorted(grouped["election_type"].dropna().unique())
-    if not categories or not methods:
-        return
+    axes[0, 0].bar(
+        x + 0.18,
+        summary["recovery_success_rate_002"],
+        0.36,
+        label="Tight (0.02)",
+    )
+    axes[0, 0].set_title("Recovery success")
+    axes[0, 0].set_ylabel("Successful runs (%)")
+    axes[0, 0].set_ylim(0, 100)
+    axes[0, 0].legend()
 
-    x = np.arange(len(categories))
-    width = 0.8 / len(methods)
-    figure, axis = plt.subplots(figsize=(10, 6))
     for index, method in enumerate(methods):
-        values = (
-            grouped[grouped["election_type"] == method]
-            .set_index(condition)
-            .reindex(categories)["recovery_time"]
-        )
-        axis.bar(
-            x + (index - (len(methods) - 1) / 2) * width,
-            values,
-            width,
-            label=method,
-        )
-    figure.suptitle(title, fontsize=14, fontweight="bold")
-    figure.text(0.5, 0.925, description, ha="center", wrap=True)
-    axis.set_xlabel(xlabel)
-    axis.set_ylabel("Median settle time (s)")
-    axis.set_xticks(x, categories, rotation=30)
-    axis.legend()
-    figure.tight_layout(rect=(0, 0, 1, 0.88))
-    figure.savefig(OUTPUT_DIRECTORY / filename, dpi=180)
+        values = metrics.loc[
+            metrics["election_type"] == method, "settle_time_01"
+        ].dropna()
+        if len(values):
+            violin = axes[0, 1].violinplot(
+                values.to_numpy(),
+                positions=[index],
+                widths=0.8,
+                showmeans=False,
+                showmedians=True,
+                showextrema=True,
+            )
+            violin["bodies"][0].set_facecolor(colors[index])
+            violin["bodies"][0].set_alpha(0.65)
+    axes[0, 1].set_title("Successful-run recovery-time distribution")
+    axes[0, 1].set_ylabel("Settle time (s)")
+
+    status_columns = [
+        ("mean_matched_percentage_01", "Matched"),
+        ("mean_unstable_percentage_01", "Unstable"),
+        ("mean_never_matched_percentage_01", "Never matched"),
+    ]
+    bottom = np.zeros(len(summary))
+    for column, label in status_columns:
+        axes[1, 0].bar(x, summary[column], bottom=bottom, label=label)
+        bottom += summary[column].to_numpy()
+    axes[1, 0].set_title("Survivor outcome composition")
+    axes[1, 0].set_ylabel("Surviving drones (%)")
+    axes[1, 0].set_ylim(0, 100)
+    axes[1, 0].legend()
+
+    excursions = metrics.merge(drone_metrics, on="run_id", how="left")
+    groups = [
+        excursions.loc[
+            excursions["election_type"] == method, "mean_excursions_01"
+        ].dropna().to_numpy()
+        for method in methods
+    ]
+    axes[1, 1].boxplot(
+        groups,
+        tick_labels=methods,
+        patch_artist=True,
+        showfliers=False,
+        boxprops={"facecolor": "#d9edf7"},
+        medianprops={"color": "#d00000", "linewidth": 2},
+    )
+    axes[1, 1].set_title("Recovery stability")
+    axes[1, 1].set_ylabel("Mean excursions per drone")
+
+    for axis in axes.flat:
+        axis.set_xticks(x, methods, rotation=25)
+        axis.grid(axis="y", alpha=0.25)
+        axis.set_axisbelow(True)
+    figure.suptitle(
+        "Recovery performance by election method",
+        fontsize=16,
+        fontweight="bold",
+    )
+    figure.text(
+        0.5,
+        0.925,
+        "Higher success and matched percentages are better; lower settle time "
+        "and excursions indicate faster, more stable recovery.",
+        ha="center",
+        wrap=True,
+    )
+    figure.tight_layout(rect=(0, 0, 1, 0.9))
+    figure.savefig(
+        OUTPUT_DIRECTORY / "recovery_method_dashboard.png",
+        dpi=180,
+    )
     plt.close(figure)
 
+
+def _save_factor_dashboard(metrics: pd.DataFrame) -> None:
+    """Save success and settle-time comparisons across scenario factors."""
+    factors = [
+        ("shape", "Formation shape"),
+        ("spread", "Formation spread (m)"),
+        ("plane", "Formation plane"),
+        ("number_of_drone", "Swarm size"),
+    ]
+    methods = sorted(metrics["election_type"].dropna().unique())
+    figure, axes = plt.subplots(
+        2,
+        len(factors),
+        figsize=(18, 8),
+        squeeze=False,
+    )
+    for column_index, (factor, label) in enumerate(factors):
+        grouped = (
+            metrics.groupby(["election_type", factor], dropna=False)
+            .agg(
+                success=("recovery_success_01", "mean"),
+                settle_time=("settle_time_01", "median"),
+            )
+            .reset_index()
+        )
+        raw_categories = grouped[factor].dropna().unique()
+        if factor in ("spread", "number_of_drone"):
+            categories = sorted(raw_categories, key=float)
+        else:
+            categories = sorted(raw_categories, key=str)
+        x = np.arange(len(categories))
+        for method in methods:
+            method_values = grouped[grouped["election_type"] == method]
+            values = method_values.set_index(factor).reindex(categories)
+            axes[0, column_index].plot(
+                x,
+                values["success"] * 100.0,
+                marker="o",
+                label=method,
+            )
+            axes[1, column_index].plot(
+                x,
+                values["settle_time"],
+                marker="o",
+                label=method,
+            )
+        axes[0, column_index].set_title(label)
+        axes[0, column_index].set_ylim(0, 100)
+        axes[0, column_index].set_ylabel("Success (%)")
+        axes[1, column_index].set_ylabel("Median settle (s)")
+        axes[1, column_index].set_xticks(
+            x,
+            [str(category) for category in categories],
+            rotation=30,
+            ha="right",
+        )
+        for axis in axes[:, column_index]:
+            axis.grid(alpha=0.25)
+            axis.set_axisbelow(True)
+    axes[0, 0].legend(loc="best")
+    figure.suptitle(
+        "Recovery response to scenario factors",
+        fontsize=16,
+        fontweight="bold",
+    )
+    figure.text(
+        0.5,
+        0.925,
+        "Each line is an election method. Compare methods within a column "
+        "to isolate factor effects; empty points indicate no successful runs.",
+        ha="center",
+        wrap=True,
+    )
+    figure.tight_layout(rect=(0, 0, 1, 0.89))
+    figure.savefig(
+        OUTPUT_DIRECTORY / "recovery_factor_dashboard.png",
+        dpi=180,
+    )
+    plt.close(figure)
+
+
+def _save_difficulty_plot(metrics: pd.DataFrame) -> None:
+    """Save recovery profiles for each of the three difficulty time windows."""
+    available_windows = [
+        (score_column, label)
+        for score_column, label in DIFFICULTY_WINDOWS
+        if score_column in metrics
+    ]
+    if not available_windows:
+        return
+    figure, axes = plt.subplots(
+        len(available_windows),
+        2,
+        figsize=(13, 5 * len(available_windows)),
+        sharex="col",
+    )
+    if len(available_windows) == 1:
+        axes = np.asarray([axes])
+
+    for row, (score_column, label) in enumerate(available_windows):
+        window_metrics = metrics.dropna(
+            subset=[score_column, "election_type"]
+        ).copy()
+        window_metrics["difficulty_band"] = _difficulty_bands(
+            window_metrics[score_column]
+        )
+        grouped = (
+            window_metrics.groupby(
+                ["election_type", "difficulty_band"],
+                as_index=False,
+            )
+            .agg(
+                recovery_success=("recovery_success_01", "mean"),
+                settle_time=("settle_time_01", "median"),
+                difficulty_value=(score_column, "mean"),
+            )
+        )
+        if grouped.empty:
+            axes[row, 0].set_visible(False)
+            axes[row, 1].set_visible(False)
+            continue
+        bands = (
+            grouped[["difficulty_band", "difficulty_value"]]
+            .drop_duplicates()
+            .sort_values("difficulty_value")["difficulty_band"]
+            .tolist()
+        )
+        methods = sorted(grouped["election_type"].unique())
+        x = np.arange(len(bands))
+        for method in methods:
+            values = (
+                grouped[grouped["election_type"] == method]
+                .set_index("difficulty_band")
+                .reindex(bands)
+            )
+            axes[row, 0].plot(
+                x,
+                values["recovery_success"] * 100.0,
+                marker="o",
+                linewidth=2,
+                label=method,
+            )
+            axes[row, 1].plot(
+                x,
+                values["settle_time"],
+                marker="o",
+                linewidth=2,
+                label=method,
+            )
+        axes[row, 0].set_title(f"{label} - Recovery success")
+        axes[row, 0].set_ylabel("Loose success (%)")
+        axes[row, 0].set_ylim(0, 100)
+        axes[row, 1].set_title(f"{label} - Recovery time")
+        axes[row, 1].set_ylabel("Median settle (s)")
+        axes[row, 0].set_xticks(
+            x,
+            [str(band) for band in bands],
+            rotation=25,
+            ha="right",
+        )
+        axes[row, 1].set_xticks(
+            x,
+            [str(band) for band in bands],
+            rotation=25,
+            ha="right",
+        )
+
+    axes[0, 0].legend(title="Election method", ncol=2)
+    for axis in axes:
+        if isinstance(axis, np.ndarray):
+            continue
+        axis.grid(alpha=0.25)
+        axis.set_axisbelow(True)
+    for axis in axes.flat:
+        axis.grid(alpha=0.25)
+        axis.set_axisbelow(True)
+    axes[-1, 0].set_xlabel("Trajectory difficulty band (easy to hard)")
+    axes[-1, 1].set_xlabel("Trajectory difficulty band (easy to hard)")
+    figure.suptitle(
+        "Recovery performance as difficulty changes across time windows",
+        fontsize=16,
+        fontweight="bold",
+    )
+    figure.text(
+        0.5,
+        0.925,
+        "Each panel uses an independent difficulty scale for its time window.",
+        ha="center",
+        wrap=True,
+    )
+    figure.tight_layout(rect=(0, 0, 1, 0.9))
+    figure.savefig(
+        OUTPUT_DIRECTORY / "recovery_by_method_and_difficulty.png",
+        dpi=180,
+    )
+    plt.close(figure)
 
 def main() -> None:
     """Create recovery CSV summaries and graphs."""
@@ -406,38 +657,7 @@ def main() -> None:
     run_metrics = _prepare_run_metrics(run_metrics)
     drone_metrics = _prepare_drone_metrics(raw_drone_metrics)
     summary = _method_summary(run_metrics, drone_metrics)
-    condition_metrics = run_metrics.merge(
-        drone_metrics,
-        on="run_id",
-        how="left",
-    )
-    condition_summary = summarize_by_conditions(
-        condition_metrics,
-        {
-            "run_count": ("run_id", "count"),
-            "recovery_success_rate_01": (
-                "recovery_success_01",
-                "mean",
-            ),
-            "median_settle_time_01": ("settle_time_01", "median"),
-            "mean_matched_percentage_01": (
-                "matched_percentage_01",
-                "mean",
-            ),
-            "mean_unstable_percentage_01": (
-                "unstable_percentage_01",
-                "mean",
-            ),
-            "mean_never_matched_percentage_01": (
-                "never_matched_percentage_01",
-                "mean",
-            ),
-            "mean_excursions_01": ("mean_excursions_01", "mean"),
-            "safety_success_rate": ("safety_success", "mean"),
-        },
-    )
-    condition_summary["recovery_success_rate_01"] *= 100.0
-    condition_summary["safety_success_rate"] *= 100.0
+    condition_summary = _condition_summary(run_metrics, drone_metrics)
 
     run_metrics.to_csv(
         OUTPUT_DIRECTORY / "recovery_run_results.csv",
@@ -451,83 +671,28 @@ def main() -> None:
         OUTPUT_DIRECTORY / "recovery_by_condition.csv",
         index=False,
     )
+    difficulty_summaries = []
+    for score_column, label in DIFFICULTY_WINDOWS:
+        band_column = score_column.replace(
+            "difficulty_score",
+            "difficulty_band",
+        )
+        window_summary = condition_summary.loc[
+            condition_summary["condition"] == band_column
+        ].copy()
+        if not window_summary.empty:
+            window_summary.insert(1, "time_window", label)
+            difficulty_summaries.append(window_summary)
+    if difficulty_summaries:
+        pd.concat(difficulty_summaries, ignore_index=True).to_csv(
+            OUTPUT_DIRECTORY / "recovery_by_method_and_difficulty.csv",
+            index=False,
+        )
     _write_conclusion(summary, condition_summary)
 
-    _save_boxplot(
-        run_metrics,
-        "settle_time_01",
-        "Recovery time by election method",
-        "Time until all surviving drones remain within the loose baseline "
-        "error tolerance.",
-        "Settle time (s)",
-        "recovery_time_by_method.png",
-    )
-    _save_bar_chart(
-        summary,
-        [
-            ("recovery_success_rate_01", "Loose tolerance"),
-            ("recovery_success_rate_002", "Tight tolerance"),
-        ],
-        "Recovery success rate by election method",
-        "Percentage of runs where every surviving drone reached the loose "
-        "or tight recovery tolerance.",
-        "Successful runs (%)",
-        "recovery_success_rate_by_method.png",
-    )
-    _save_bar_chart(
-        summary,
-        [
-            ("mean_matched_percentage_01", "Matched"),
-            ("mean_unstable_percentage_01", "Unstable"),
-            ("mean_never_matched_percentage_01", "Never matched"),
-        ],
-        "Recovery status by election method",
-        "Average percentage of surviving drones classified as matched, "
-        "unstable, or never matched.",
-        "Drones (%)",
-        "recovery_status_by_method.png",
-    )
-    _save_boxplot(
-        run_metrics.merge(drone_metrics, on="run_id", how="left"),
-        "mean_excursions_01",
-        "Recovery excursions by election method",
-        "Average number of times a drone leaves the loose tolerance after "
-        "first matching it.",
-        "Mean excursions per drone",
-        "recovery_excursions_by_method.png",
-    )
-    _save_condition_plot(
-        run_metrics,
-        "shape",
-        "Recovery time by formation shape",
-        "Lower values indicate faster recovery for each formation shape.",
-        "Formation shape",
-        "recovery_time_by_shape.png",
-    )
-    _save_condition_plot(
-        run_metrics,
-        "spread",
-        "Recovery time by formation spread",
-        "Shows how the distance between formation members affects recovery.",
-        "Formation spread (m)",
-        "recovery_time_by_spread.png",
-    )
-    _save_condition_plot(
-        run_metrics,
-        "number_of_drone",
-        "Recovery time by swarm size",
-        "Shows how the number of drones affects recovery.",
-        "Number of drones",
-        "recovery_time_by_swarm_size.png",
-    )
-    _save_condition_plot(
-        run_metrics,
-        "difficulty_band",
-        "Recovery time by trajectory difficulty",
-        "Compares recovery across easy-to-hard trajectory difficulty bands.",
-        "Trajectory difficulty",
-        "recovery_time_by_difficulty.png",
-    )
+    _save_method_dashboard(run_metrics, summary, drone_metrics)
+    _save_factor_dashboard(run_metrics)
+    _save_difficulty_plot(run_metrics)
 
     print(f"Wrote CSV files and graphs to {OUTPUT_DIRECTORY}")
 

@@ -166,8 +166,10 @@ python -m analysis.data_analysis.trajectory_difficulty_calculate
 Trajectory difficulty is calculated from completed non-failure runs using the
 leader trajectory (`drone = 0`) and stores three rows per `path_id` and
 `fail_time`: one second before failure, one second after failure, and three
-seconds after failure. The analysis setup command recreates the analysis
-tables, so rerunning it removes previously calculated analysis rows.
+seconds after failure. Metrics analyses use the continuous `difficulty_score`
+directly: difficulty plots show one point per failed run rather than grouping
+trajectories into difficulty grades. The analysis setup command recreates the
+analysis tables, so rerunning it removes previously calculated analysis rows.
 
 ### Reset generated data
 

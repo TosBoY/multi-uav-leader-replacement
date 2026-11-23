@@ -18,6 +18,7 @@ try:
     from ._common import (
         PROJECT_ROOT,
         load_run_metrics,
+        save_faceted_difficulty_scatter,
         summarize_by_conditions,
     )
 except ImportError:
@@ -26,6 +27,7 @@ except ImportError:
     from analysis.metrics_analysis._common import (
         PROJECT_ROOT,
         load_run_metrics,
+        save_faceted_difficulty_scatter,
         summarize_by_conditions,
     )
 
@@ -216,7 +218,7 @@ def rank_mission_runs(metrics: pd.DataFrame) -> pd.DataFrame:
 
 
 def _method_summary(metrics: pd.DataFrame) -> pd.DataFrame:
-    """Summarize mission tiers and continuous metrics by election method."""
+    """Summarize mission-tier counts and rates by election method."""
     return (
         metrics.groupby("election_type", as_index=False)
         .agg(
@@ -228,10 +230,9 @@ def _method_summary(metrics: pd.DataFrame) -> pd.DataFrame:
             tier_0_count=("mission_tier", lambda values: (values == 0).sum()),
             tier_4_rate=("mission_tier", lambda values: 100.0 * (values == 4).mean()),
             tier_3_rate=("mission_tier", lambda values: 100.0 * (values == 3).mean()),
-            full_recovery_rate=("coarse_recovery", lambda values: 100.0 * values.mean()),
-            mean_settle_time_01=("settle_time_01", "mean"),
-            mean_settle_time_002=("settle_time_002", "mean"),
-            mean_error_integral_sum=("error_integral_sum", "mean"),
+            tier_2_rate=("mission_tier", lambda values: 100.0 * (values == 2).mean()),
+            tier_1_rate=("mission_tier", lambda values: 100.0 * (values == 1).mean()),
+            tier_0_rate=("mission_tier", lambda values: 100.0 * (values == 0).mean()),
         )
         .sort_values("election_type")
         .reset_index(drop=True)
@@ -284,13 +285,6 @@ def _condition_summary(metrics: pd.DataFrame) -> pd.DataFrame:
                 "mission_tier",
                 lambda values: 100.0 * (values == 0).mean(),
             ),
-            "full_recovery_rate": (
-                "coarse_recovery",
-                lambda values: 100.0 * values.mean(),
-            ),
-            "mean_settle_time_01": ("settle_time_01", "mean"),
-            "mean_settle_time_002": ("settle_time_002", "mean"),
-            "mean_error_integral_sum": ("error_integral_sum", "mean"),
         },
     )
 
@@ -306,12 +300,6 @@ def _write_conclusion(
         def percent(value: object) -> str:
             return "N/A" if pd.isna(value) else f"{float(value):.1f}%"
 
-        best_fine = method_summary.loc[
-            method_summary["tier_4_rate"].idxmax()
-        ]
-        best_coarse = method_summary.loc[
-            method_summary["full_recovery_rate"].idxmax()
-        ]
         tier_counts = [
             int(method_summary[f"tier_{tier}_count"].sum())
             for tier in range(5)
@@ -337,25 +325,15 @@ def _write_conclusion(
             ),
             "",
             "Method comparison",
-            (
-                f"- Best fine recovery: {best_fine['election_type']} "
-                f"({percent(best_fine['tier_4_rate'])})"
-            ),
-            (
-                f"- Best coarse recovery: {best_coarse['election_type']} "
-                f"({percent(best_coarse['full_recovery_rate'])})"
-            ),
         ]
         for _, row in method_summary.iterrows():
             conclusion_lines.append(
                 f"- {row['election_type']}: runs={int(row['run_count'])}, "
                 f"Tier 4={percent(row['tier_4_rate'])}, "
                 f"Tier 3={percent(row['tier_3_rate'])}, "
-                f"mean settle (coarse)="
-                f"{row['mean_settle_time_01']:.3f} s, "
-                f"mean settle (fine)="
-                f"{row['mean_settle_time_002']:.3f} s, "
-                f"mean error integral={row['mean_error_integral_sum']:.3f}"
+                f"Tier 2={percent(row['tier_2_rate'])}, "
+                f"Tier 1={percent(row['tier_1_rate'])}, "
+                f"Tier 0={percent(row['tier_0_rate'])}"
             )
         valid_conditions = condition_summary.dropna(
             subset=["tier_4_rate"],
@@ -489,6 +467,26 @@ def _save_tier_rates_by_condition(
     if tier not in TIER_NAMES:
         raise ValueError(f"Unsupported mission tier: {tier}")
     if metrics.empty or condition not in metrics or "election_type" not in metrics:
+        return
+
+    if condition == "difficulty_score":
+        valid = metrics.dropna(subset=["difficulty_score", "mission_tier"])
+        if valid.empty:
+            return
+        valid = valid.assign(
+            tier_value=100.0 * valid["mission_tier"].eq(tier),
+        )
+        save_faceted_difficulty_scatter(
+            valid,
+            "tier_value",
+            OUTPUT_DIRECTORY,
+            filename,
+            title,
+            f"{TIER_NAMES[tier]}: each point represents one failed run.",
+            f"Tier {tier} assignment (0 or 100%)",
+            y_jitter=2.0,
+            y_limits=(-5.0, 105.0),
+        )
         return
 
     grouped = (
@@ -641,9 +639,345 @@ def _save_recovery_rates_by_method(summary: pd.DataFrame) -> None:
     plt.close(figure)
 
 
+def _save_compact_condition_overview(metrics: pd.DataFrame) -> None:
+    """Save readable Tier 4 and Tier 0 profiles across scenario factors."""
+    OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    if metrics.empty or "election_type" not in metrics:
+        return
+
+    overview = metrics.copy()
+    if "difficulty_score" in overview:
+        difficulty = overview["difficulty_score"].dropna()
+        if len(difficulty) >= 4:
+            try:
+                band_values, _ = pd.qcut(
+                    overview["difficulty_score"],
+                    q=4,
+                    duplicates="drop",
+                    retbins=True,
+                )
+                overview["difficulty_band"] = band_values.astype(str)
+            except ValueError:
+                overview["difficulty_band"] = pd.cut(
+                    overview["difficulty_score"],
+                    bins=4,
+                    include_lowest=True,
+                    duplicates="drop",
+                ).astype(str)
+        else:
+            overview["difficulty_band"] = overview["difficulty_score"].round(2).astype(str)
+
+    conditions = [
+        ("shape", "Formation shape"),
+        ("spread", "Formation spread"),
+        ("number_of_drone", "Swarm size"),
+        ("plane", "Trajectory plane"),
+        ("difficulty_band", "Difficulty band"),
+    ]
+    methods = sorted(overview["election_type"].dropna().unique())
+    if not methods:
+        return
+
+    figure, axes = plt.subplots(2, 5, figsize=(20, 8), squeeze=False)
+
+    for row_index, tier in enumerate((4, 0)):
+        outcome_name = "Tier 4: Full, fine" if tier == 4 else "Tier 0: Unsafe"
+        for column_index, (condition, condition_name) in enumerate(conditions):
+            axis = axes[row_index, column_index]
+            if condition not in overview:
+                axis.axis("off")
+                continue
+
+            grouped = (
+                overview.dropna(subset=[condition])
+                .groupby(["election_type", condition], as_index=False)
+                .agg(
+                    rate=("mission_tier", lambda values: 100.0 * (values == tier).mean()),
+                )
+            )
+            raw_categories = grouped[condition].dropna().unique().tolist()
+            if condition in ("spread", "number_of_drone"):
+                categories = sorted(raw_categories, key=lambda value: float(value))
+            else:
+                categories = sorted(raw_categories, key=lambda value: str(value))
+
+            x = np.arange(len(categories))
+            for method_index, method in enumerate(methods):
+                method_rows = grouped[grouped["election_type"] == method]
+                values = [
+                    float(method_rows.loc[
+                        method_rows[condition].astype(str) == str(category),
+                        "rate",
+                    ].iloc[0])
+                    if not method_rows.loc[
+                        method_rows[condition].astype(str) == str(category),
+                        "rate",
+                    ].empty
+                    else np.nan
+                    for category in categories
+                ]
+                axis.plot(
+                    x,
+                    values,
+                    marker="o",
+                    linewidth=1.8,
+                    markersize=4.5,
+                    label=method,
+                    color=f"C{method_index}",
+                )
+
+            axis.set_title(
+                f"{outcome_name}\n{condition_name}",
+                fontsize=9,
+            )
+            axis.set_xticks(x)
+            axis.set_xticklabels([str(category) for category in categories], rotation=35, ha="right", fontsize=7)
+            axis.set_ylim(0, 100)
+            axis.set_ylabel("Failed runs (%)" if column_index == 0 else "")
+            axis.grid(axis="y", alpha=0.25)
+            axis.set_axisbelow(True)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    figure.legend(handles, labels, loc="lower center", ncol=len(methods), frameon=False)
+    figure.suptitle(
+        "Mission tier profiles across scenario factors",
+        fontsize=16,
+        fontweight="bold",
+        y=0.995,
+    )
+    figure.text(
+        0.5,
+        0.925,
+        "Top row: strongest outcome (Tier 4). Bottom row: weakest outcome (Tier 0).",
+        ha="center",
+        fontsize=10,
+    )
+    figure.tight_layout(rect=(0, 0.08, 1, 0.91))
+    figure.savefig(
+        OUTPUT_DIRECTORY / "mission_success_condition_overview.png",
+        dpi=180,
+    )
+    plt.close(figure)
+
+
+def _save_all_tier_factor_profiles(metrics: pd.DataFrame) -> None:
+    """Save one readable all-tier profile for each scenario factor."""
+    OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    if metrics.empty or "election_type" not in metrics:
+        return
+
+    overview = metrics.copy()
+    if "difficulty_score" in overview:
+        difficulty = overview["difficulty_score"].dropna()
+        if len(difficulty) >= 4:
+            try:
+                band_values, _ = pd.qcut(
+                    overview["difficulty_score"],
+                    q=4,
+                    duplicates="drop",
+                    retbins=True,
+                )
+                overview["difficulty_band"] = band_values.astype(str)
+            except ValueError:
+                overview["difficulty_band"] = pd.cut(
+                    overview["difficulty_score"],
+                    bins=4,
+                    include_lowest=True,
+                    duplicates="drop",
+                ).astype(str)
+        else:
+            overview["difficulty_band"] = overview["difficulty_score"].round(2).astype(str)
+
+    conditions = [
+        ("shape", "Formation shape", "formation_shape"),
+        ("spread", "Formation spread", "formation_spread"),
+        ("number_of_drone", "Swarm size", "swarm_size"),
+        ("plane", "Trajectory plane", "trajectory_plane"),
+        ("difficulty_band", "Trajectory difficulty", "trajectory_difficulty"),
+    ]
+    methods = sorted(overview["election_type"].dropna().unique())
+    colors = ["#d62728", "#ff7f0e", "#bcbd22", "#2ca02c", "#1f77b4"]
+
+    for condition, condition_name, filename_suffix in conditions:
+        if condition not in overview:
+            continue
+
+        grouped = (
+            overview.dropna(subset=[condition])
+            .groupby(["election_type", condition], as_index=False)
+            .agg(
+                **{
+                    f"tier_{tier}_rate": (
+                        "mission_tier",
+                        lambda values, tier=tier: 100.0 * (values == tier).mean(),
+                    )
+                    for tier in range(5)
+                }
+            )
+        )
+        raw_categories = grouped[condition].dropna().unique().tolist()
+        if condition in ("spread", "number_of_drone"):
+            categories = sorted(raw_categories, key=lambda value: float(value))
+        else:
+            categories = sorted(raw_categories, key=lambda value: str(value))
+
+        figure, axes = plt.subplots(5, 1, figsize=(12, 14), sharex=True, squeeze=False)
+        x = np.arange(len(categories))
+        width = 0.8 / max(len(methods), 1)
+
+        for tier in range(5):
+            axis = axes[tier, 0]
+            for method_index, method in enumerate(methods):
+                method_rows = grouped[grouped["election_type"] == method]
+                values = []
+                for category in categories:
+                    match = method_rows[
+                        method_rows[condition].astype(str) == str(category)
+                    ]
+                    values.append(
+                        float(match[f"tier_{tier}_rate"].iloc[0])
+                        if not match.empty
+                        else 0.0
+                    )
+                offset = (method_index - (len(methods) - 1) / 2) * width
+                axis.bar(
+                    x + offset,
+                    values,
+                    width,
+                    label=method,
+                    color=colors[method_index % len(colors)],
+                )
+            axis.set_title(f"Tier {tier}: {TIER_NAMES[tier]}", loc="left", fontsize=11)
+            axis.set_ylabel("Failed runs (%)")
+            axis.set_ylim(0, 100)
+            axis.grid(axis="y", alpha=0.25)
+            axis.set_axisbelow(True)
+
+        axes[-1, 0].set_xticks(
+            x,
+            [str(category) for category in categories],
+            rotation=35,
+            ha="right",
+        )
+        axes[-1, 0].set_xlabel(condition_name)
+        axes[0, 0].legend(loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False)
+        figure.suptitle(
+            f"Mission tiers across {condition_name.lower()}",
+            fontsize=16,
+            fontweight="bold",
+        )
+        figure.tight_layout(rect=(0, 0, 0.86, 0.96))
+        figure.savefig(
+            OUTPUT_DIRECTORY / f"mission_success_by_{filename_suffix}.png",
+            dpi=180,
+        )
+        plt.close(figure)
+
+
+def _save_method_dashboard(
+    metrics: pd.DataFrame,
+    summary: pd.DataFrame,
+) -> None:
+    """Save tier distribution and per-tier method rates."""
+    if summary.empty:
+        return
+
+    methods = summary["election_type"].tolist()
+    x = np.arange(len(methods))
+    colors = ["#d62728", "#ff7f0e", "#bcbd22", "#2ca02c", "#1f77b4"]
+    figure, axes = plt.subplots(1, 2, figsize=(16, 7))
+
+    grouped = (
+        metrics.groupby("election_type", sort=True)["mission_tier"]
+        .value_counts(normalize=True)
+        .mul(100.0)
+        .rename("percentage")
+        .reset_index()
+    )
+    bottom = np.zeros(len(methods))
+    for tier in range(5):
+        values = (
+            grouped[grouped["mission_tier"] == tier]
+            .set_index("election_type")
+            .reindex(methods)["percentage"]
+            .fillna(0.0)
+            .to_numpy()
+        )
+        axes[0].bar(
+            x,
+            values,
+            bottom=bottom,
+            label=f"Tier {tier}: {TIER_NAMES[tier]}",
+            color=colors[tier],
+        )
+        bottom += values
+    axes[0].set_title("Tier distribution")
+    axes[0].set_xticks(x, methods, rotation=25, ha="right")
+    axes[0].set_ylabel("Failed runs (%)")
+    axes[0].set_ylim(0, 100)
+    axes[0].legend(loc="upper left", bbox_to_anchor=(1.02, 1), fontsize=9)
+
+    tier_width = 0.15
+    for tier_index, tier in enumerate(range(5)):
+        offset = (tier_index - 2) * tier_width
+        values = summary[f"tier_{tier}_rate"].to_numpy()
+        bars = axes[1].bar(
+            x + offset,
+            values,
+            width=tier_width,
+            label=f"Tier {tier}: {TIER_NAMES[tier]}",
+            color=colors[tier],
+        )
+        for bar, value in zip(bars, values):
+            axes[1].text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 1.0,
+                f"{value:.1f}",
+                ha="center",
+                va="bottom",
+                fontsize=7,
+                rotation=90,
+            )
+
+    axes[1].set_title("Tier rate by election method")
+    axes[1].set_ylabel("Failed runs (%)")
+    axes[1].set_xticks(x, methods, rotation=25, ha="right")
+    axes[1].set_ylim(0, 100)
+    axes[1].legend(loc="upper left", bbox_to_anchor=(1.02, 1), fontsize=9)
+
+    for axis in axes:
+        axis.grid(axis="y", alpha=0.25)
+        axis.set_axisbelow(True)
+    figure.suptitle(
+        "Mission success by election method",
+        fontsize=16,
+        fontweight="bold",
+    )
+    figure.text(
+        0.5,
+        0.925,
+        "Tier 4 is the strongest outcome and Tier 0 is the weakest.",
+        ha="center",
+        wrap=True,
+    )
+    figure.tight_layout(rect=(0, 0, 1, 0.88))
+    figure.savefig(
+        OUTPUT_DIRECTORY / "mission_success_method_dashboard.png",
+        dpi=180,
+    )
+    plt.close(figure)
+
+
 def main() -> None:
     """Load failed runs, classify them, and write ranked CSV outputs and plots."""
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    for legacy_name in (
+        "mission_tier_distribution_by_method.png",
+        "full_recovery_rate_by_method.png",
+    ):
+        legacy_plot = OUTPUT_DIRECTORY / legacy_name
+        if legacy_plot.exists():
+            legacy_plot.unlink()
     metrics = rank_mission_runs(load_run_metrics(RUN_COLUMNS))
     metrics.to_csv(OUTPUT_DIRECTORY / "mission_success_run_results.csv", index=False)
     method_summary = _method_summary(metrics)
@@ -667,51 +1001,9 @@ def main() -> None:
         )
     )
     _write_conclusion(method_summary, condition_summary)
-    _save_tier_distribution_by_method(metrics)
-    _save_tier_distribution_by_tier(metrics)
-    _save_recovery_rates_by_method(method_summary)
-    condition_specs = [
-        (
-            "number_of_drone",
-            "mission-success rate across swarm size",
-            "Number of drones",
-            "swarm_size",
-        ),
-        (
-            "shape",
-            "mission-success rate across formation shape",
-            "Formation shape",
-            "formation_shape",
-        ),
-        (
-            "spread",
-            "mission-success rate across formation spread",
-            "Formation spread (m)",
-            "formation_spread",
-        ),
-        (
-            "plane",
-            "mission-success rate across trajectory plane",
-            "Trajectory plane",
-            "trajectory_plane",
-        ),
-        (
-            "difficulty_band",
-            "mission-success rate across trajectory difficulty",
-            "Trajectory difficulty",
-            "difficulty",
-        ),
-    ]
-    for tier in range(5):
-        for condition, description, xlabel, suffix in condition_specs:
-            _save_tier_rates_by_condition(
-                metrics,
-                condition,
-                tier,
-                f"{TIER_NAMES[tier]} - Tier {tier} {description}",
-                xlabel,
-                f"mission_tier_{tier}_by_{suffix}.png",
-            )
+    _save_method_dashboard(metrics, method_summary)
+    _save_compact_condition_overview(metrics)
+    _save_all_tier_factor_profiles(metrics)
     print(f"Wrote mission-success results to {OUTPUT_DIRECTORY}")
 
 
