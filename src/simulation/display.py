@@ -3,11 +3,44 @@
 from collections.abc import Mapping
 from typing import Any
 
+from cycler import cycler
 import matplotlib.pyplot as plt
 import numpy as np
 
 from rotorpy.utils.animate import animate
 from rotorpy.world import World
+
+
+_NON_LEADER_COLORS = (
+	"#FF8787",  # light coral red
+    "#74C0FC",  # light sky blue
+    "#8CE99A",  # light mint green
+    "#FFE066",  # light yellow
+    "#D0BFFF",  # light lavender
+    "#FFC078",  # light orange
+    "#63E6BE",  # light teal
+    "#FAA2C1",  # light pink
+	"#FF6B6B",
+	"#4DABF7",
+	"#51CF66",
+	"#FCC419",
+	"#CC5DE8",
+	"#FF922B",
+	"#20C997",
+	"#F06595",
+)
+
+
+def _drone_colors(drones: list[int]) -> list[str]:
+	colors = []
+	non_leader_index = 0
+	for drone in drones:
+		if drone == 0:
+			colors.append("#000000")
+		else:
+			colors.append(_NON_LEADER_COLORS[non_leader_index % len(_NON_LEADER_COLORS)])
+			non_leader_index += 1
+	return colors
 
 
 def _scene_bounds(positions: np.ndarray) -> tuple[float, float, float, float, float, float]:
@@ -46,16 +79,17 @@ def _apply_scene_bounds(ax: Any, scene_bounds: tuple[float, float, float, float,
 	)
 
 
-def _maximize_figure(figure: Any) -> None:
+def _maximize_figure(figure: Any, *, axes_height: float = 0.98) -> None:
 	"""Maximize a figure window and expand its axes to nearly fill the window."""
 	figure.canvas.manager.window.state("zoomed")
 	for ax in figure.axes:
-		ax.set_position((0.01, 0.01, 0.98, 0.98))
+		ax.set_position((0.01, 0.01, 0.98, axes_height))
 
 
 def display_simulation(results: Mapping[str, Any]) -> Any:
 	"""Display recorded drone paths and animate the completed simulation."""
 	drones = results["drones"]
+	drone_colors = _drone_colors(drones)
 	positions = results["positions"]
 	scene_bounds = _scene_bounds(positions)
 	world = World.empty(scene_bounds)
@@ -71,6 +105,7 @@ def display_simulation(results: Mapping[str, Any]) -> Any:
 			path[:, 1],
 			path[:, 2],
 			".",
+			color=drone_colors[index],
 			label=f"Drone {drone}",
 		)
 
@@ -90,17 +125,19 @@ def display_simulation(results: Mapping[str, Any]) -> Any:
 	ax.legend()
 	_maximize_figure(fig_3d)
 
-	animation = animate(
-		results["time"],
-		positions,
-		results["rotations"],
-		results["wind"],
-		animate_wind=False,
-		world=world,
-	)
+	# RotorPy assigns each animated drone its axes' next color.
+	with plt.rc_context({"axes.prop_cycle": cycler(color=drone_colors)}):
+		animation = animate(
+			results["time"],
+			positions,
+			results["rotations"],
+			results["wind"],
+			animate_wind=False,
+			world=world,
+		)
 	animation_figure = getattr(animation, "_fig", None)
 	if animation_figure is not None and animation_figure.axes:
 		_apply_scene_bounds(animation_figure.axes[0], scene_bounds)
-		_maximize_figure(animation_figure)
+		_maximize_figure(animation_figure, axes_height=0.93)
 	plt.show()
 	return animation
