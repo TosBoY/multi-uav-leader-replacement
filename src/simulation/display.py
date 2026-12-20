@@ -46,6 +46,13 @@ def _apply_scene_bounds(ax: Any, scene_bounds: tuple[float, float, float, float,
 	)
 
 
+def _maximize_figure(figure: Any) -> None:
+	"""Maximize a figure window and expand its axes to nearly fill the window."""
+	figure.canvas.manager.window.state("zoomed")
+	for ax in figure.axes:
+		ax.set_position((0.01, 0.01, 0.98, 0.98))
+
+
 def display_simulation(results: Mapping[str, Any]) -> Any:
 	"""Display recorded drone paths and animate the completed simulation."""
 	drones = results["drones"]
@@ -81,6 +88,7 @@ def display_simulation(results: Mapping[str, Any]) -> Any:
 			label=f"Drone {promoted_leader} promoted",
 		)
 	ax.legend()
+	_maximize_figure(fig_3d)
 
 	animation = animate(
 		results["time"],
@@ -93,5 +101,6 @@ def display_simulation(results: Mapping[str, Any]) -> Any:
 	animation_figure = getattr(animation, "_fig", None)
 	if animation_figure is not None and animation_figure.axes:
 		_apply_scene_bounds(animation_figure.axes[0], scene_bounds)
+		_maximize_figure(animation_figure)
 	plt.show()
 	return animation

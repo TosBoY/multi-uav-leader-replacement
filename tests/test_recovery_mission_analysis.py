@@ -208,6 +208,33 @@ def test_method_dashboard_is_created_without_tight_heatmap(tmp_path, monkeypatch
     assert plot_path.stat().st_size > 0
 
 
+def test_vertical_method_dashboard_is_tall_and_created(tmp_path, monkeypatch):
+    from matplotlib import image as mpl_image
+
+    import analysis.metrics_analysis.missio_success_analysis_extra as extra_module
+
+    frame = pd.DataFrame([
+        base_row(run_id=run_id, election_type=method, mission_tier=tier)
+        for run_id, (method, tier) in enumerate([
+            ("central", 0),
+            ("closest", 2),
+            ("smallest_id", 4),
+        ], start=1)
+    ])
+    summary = _method_summary(frame)
+    monkeypatch.setattr(extra_module, "OUTPUT_DIRECTORY", tmp_path)
+    monkeypatch.setattr(
+        extra_module,
+        "OUTPUT_PATH",
+        tmp_path / "mission_success_method_dashboard_vertical.png",
+    )
+    extra_module._save_method_dashboard(frame, summary)
+
+    image = mpl_image.imread(extra_module.OUTPUT_PATH)
+    assert extra_module.OUTPUT_PATH.exists()
+    assert image.shape[0] > image.shape[1]
+
+
 def test_factor_profiles_are_created(tmp_path, monkeypatch):
     import analysis.metrics_analysis.mission_success_analysis as mission_module
 

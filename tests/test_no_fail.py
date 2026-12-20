@@ -27,7 +27,7 @@ class TestSimRunnerLeaderPromotionLine(unittest.TestCase):
         simulation_time = 20.0
         leader_failure_time = 15.0
         leader_path = make_leader_path(
-            path_type="random",
+            path_type="line",
             first_waypoint=initial_positions[0],
             velocity=leader_speed,
             time=simulation_time,
@@ -47,11 +47,11 @@ class TestSimRunnerLeaderPromotionLine(unittest.TestCase):
             route_aligned_formation=True,
             sim_rate=100,
             t_final=simulation_time,
-            print_path=True,
-            # print_path=False,
-            display=False,
-            # save_data=False,
-            save_data=True,
+            # print_path=True,
+            print_path=False,
+            display=True,
+            save_data=False,
+            # save_data=True,
             print_to_console=False,
         )
 

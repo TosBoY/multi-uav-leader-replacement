@@ -20,8 +20,8 @@ class TestSimRunnerLeaderPromotionLine(unittest.TestCase):
         initial_positions = make_formation(
             number_of_drones=len(drones),
             formation_type="leader_follower",
-            shape="grid",
-            spread=3.0,
+            shape="line_x",
+            spread=1.0,
             plane="yz",
             leader_index=initial_leader,
             leader_position=leader_start,
@@ -31,13 +31,13 @@ class TestSimRunnerLeaderPromotionLine(unittest.TestCase):
         simulation_time = 10.0
         leader_failure_time = simulation_time / 2.0
         leader_path = make_leader_path(
-            path_type="line",
+            path_type="random",
             first_waypoint=initial_positions[initial_leader],
             velocity=leader_speed,
             time=simulation_time,
             initial_heading=leader_heading,
             print_waypoints=False,
-            seed=None,
+            seed=200,
         )
 
         results = run_simulation(
@@ -45,9 +45,10 @@ class TestSimRunnerLeaderPromotionLine(unittest.TestCase):
             initial_leader=initial_leader,
             initial_positions=initial_positions,
             leader_path=leader_path,
-            leader_failure_time= leader_failure_time,
+            leader_failure_time= None,
             election_type="minimum_travel",
             sim_rate=100,
+            route_aligned_formation=True,
             t_final=simulation_time,
             display=True,
             save_data=False,
