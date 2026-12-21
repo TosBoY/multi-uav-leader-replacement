@@ -35,7 +35,67 @@ except ImportError:
 
 OUTPUT_DIRECTORY = PROJECT_ROOT / "results" / "analysis" / "mission_success"
 OUTPUT_PATH = OUTPUT_DIRECTORY / "mission_success_method_dashboard_vertical.png"
+SINGLE_OUTPUT_PATH = (
+    OUTPUT_DIRECTORY / "mission_success_method_dashboard_single.png"
+)
 TIER_COLORS = ["#d62728", "#ff7f0e", "#bcbd22", "#2ca02c", "#1f77b4"]
+
+
+def _save_single_tier_rate_dashboard(
+    summary: pd.DataFrame,
+) -> None:
+    """Save only the tier rate by election method graph."""
+    if summary.empty:
+        return
+
+    methods = summary["election_type"].tolist()
+    x = np.arange(len(methods))
+    figure, axis = plt.subplots(figsize=(14, 8))
+
+    tier_width = 0.15
+    for tier_index, tier in enumerate(range(5)):
+        offset = (tier_index - 2) * tier_width
+        values = summary[f"tier_{tier}_rate"].to_numpy()
+        bars = axis.bar(
+            x + offset,
+            values,
+            width=tier_width,
+            label=f"Tier {tier}: {TIER_NAMES[tier]}",
+            color=TIER_COLORS[tier],
+        )
+        for bar, value in zip(bars, values):
+            axis.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 1.5,
+                f"{value:.1f}",
+                ha="center",
+                va="bottom",
+                fontsize=12,
+                rotation=90,
+            )
+
+    axis.set_title("Tier rate by election method", fontsize=23, pad=14)
+    axis.set_ylabel("Failed runs (%)", fontsize=16)
+    axis.set_xticks(x, methods, rotation=30, ha="right")
+    axis.set_ylim(0, 108)
+    axis.tick_params(axis="both", labelsize=13)
+    axis.grid(axis="y", alpha=0.25)
+    axis.set_axisbelow(True)
+    axis.legend(
+        loc="upper right",
+        fontsize=11,
+        frameon=True,
+    )
+    figure.suptitle(
+        "Mission success by election method",
+        fontsize=26,
+        fontweight="bold",
+        y=0.98,
+    )
+    figure.tight_layout(rect=(0.03, 0.03, 0.98, 0.93))
+    OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    figure.savefig(SINGLE_OUTPUT_PATH, dpi=180)
+    plt.close(figure)
 
 
 def _save_method_dashboard(
@@ -153,8 +213,13 @@ def _save_method_dashboard(
 def main() -> None:
     """Load mission metrics and save only the vertical method dashboard."""
     metrics = rank_mission_runs(load_run_metrics(RUN_COLUMNS))
-    _save_method_dashboard(metrics, _method_summary(metrics))
-    print(f"Wrote vertical mission-success dashboard to {OUTPUT_PATH}")
+    summary = _method_summary(metrics)
+    _save_method_dashboard(metrics, summary)
+    _save_single_tier_rate_dashboard(summary)
+    print(
+        f"Wrote vertical mission-success dashboard to {OUTPUT_PATH}\n"
+        f"Wrote single tier-rate dashboard to {SINGLE_OUTPUT_PATH}"
+    )
 
 
 if __name__ == "__main__":
